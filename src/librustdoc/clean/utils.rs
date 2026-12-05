@@ -316,8 +316,29 @@ pub(crate) fn name_from_pat(p: &hir::Pat<'_>) -> Symbol {
         PatKind::Or(pats) => {
             fmt::from_fn(|f| pats.iter().map(|p| name_from_pat(p)).joined(" | ", f)).to_string()
         }
-        PatKind::Tuple(elts, _) => {
-            format!("({})", fmt::from_fn(|f| elts.iter().map(|p| name_from_pat(p)).joined(", ", f)))
+        PatKind::Tuple(elts, dotdotpos) => {
+            let mut out = "(".to_string();
+            let dotdotpos = dotdotpos.as_opt_usize().unwrap_or(elts.len() + 1);
+            let extra = if dotdotpos <= elts.len() { 1 } else { 0 };
+            let mut args = Vec::with_capacity(elts.len() + extra);
+            args.extend(elts.iter().map(|p| name_from_pat(p)));
+            if dotdotpos == args.len() {
+                args.push(sym::dotdot);
+            } else if dotdotpos < args.len() {
+                args.insert(dotdotpos, sym::dotdot);
+            }
+            let needs_comma = args.len() == 1;
+            for (pos, arg) in args.into_iter().enumerate() {
+                if pos > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(arg.as_str());
+            }
+            if needs_comma {
+                out.push(',');
+            }
+            out.push(')');
+            out
         }
         PatKind::Deref(p) => format!("deref!({})", name_from_pat(p)),
         PatKind::Expr(..) => {
