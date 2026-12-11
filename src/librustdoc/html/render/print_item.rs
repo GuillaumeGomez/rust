@@ -328,7 +328,7 @@ pub(super) fn print_item(
                 write!(buf, "{}", item_struct(cx, item, s, &sidebar_links))
             }
             ItemKind::Union(s) => write!(buf, "{}", item_union(cx, item, s, &sidebar_links)),
-            ItemKind::Enum(e) => write!(buf, "{}", item_enum(cx, item, e)),
+            ItemKind::Enum(e) => write!(buf, "{}", item_enum(cx, item, e, &sidebar_links)),
             ItemKind::TypeAlias(t) => {
                 write!(buf, "{}", item_type_alias(cx, item, t, Rc::clone(&sidebar_links)))
             }
@@ -1505,7 +1505,7 @@ fn item_type_alias(
                         is_non_exhaustive: *is_non_exhaustive,
                         def_id: adt_def_id,
                     }
-                    .render_into(cx, it, true, w)?;
+                    .render_into(cx, it, true, w, Rc::clone(&sidebar_links))?;
                 }
                 clean::TypeAliasInnerType::Union { fields } => {
                     ItemUnion {
@@ -1515,7 +1515,7 @@ fn item_type_alias(
                         generics: &t.generics,
                         is_type_alias: true,
                         def_id: adt_def_id,
-                        fields_links: FieldsLinks::new(Rc::clone(&sidebar_links)),
+                        fields_links: FieldsLinks::for_struct_like(Rc::clone(&sidebar_links)),
                     }
                     .render_into(w)?;
                 }
@@ -1648,11 +1648,16 @@ fn item_type_alias(
 struct FieldsLinks {
     sidebar_links: Rc<RefCell<Vec<LinkBlock>>>,
     fields: RefCell<Vec<Link>>,
+    is_struct_like: bool,
 }
 
 impl FieldsLinks {
-    fn new(sidebar_links: Rc<RefCell<Vec<LinkBlock>>>) -> Self {
-        Self { sidebar_links, fields: RefCell::default() }
+    fn for_struct_like(sidebar_links: Rc<RefCell<Vec<LinkBlock>>>) -> Self {
+        Self { sidebar_links, fields: RefCell::default(), is_struct_like: true }
+    }
+
+    fn for_enum(sidebar_links: Rc<RefCell<Vec<LinkBlock>>>) -> Self {
+        Self { sidebar_links, fields: RefCell::default(), is_struct_like: false }
     }
 
     fn push(&self, link: Link) {
@@ -1665,7 +1670,9 @@ impl Drop for FieldsLinks {
         let fields = self.fields.take();
         if !fields.is_empty() {
             self.sidebar_links.borrow_mut().push(LinkBlock::new(
-                SidebarHeading::Fields,
+                // `SidebarHeadings` is not `Copy` so easier to keep a boolean and generate the
+                // correct one here...
+                if self.is_struct_like { SidebarHeading::Fields } else { SidebarHeading::Variants },
                 "fields".into(),
                 "structfield",
                 fields,
@@ -1777,7 +1784,7 @@ fn item_union(
             generics: &s.generics,
             is_type_alias: false,
             def_id: it.def_id().unwrap(),
-            fields_links: FieldsLinks::new(Rc::clone(sidebar_links)),
+            fields_links: FieldsLinks::for_struct_like(Rc::clone(sidebar_links)),
         }
         .render_into(w)?;
         Ok(())
@@ -1826,6 +1833,7 @@ impl<'clean> DisplayEnum<'clean> {
         it: &clean::Item,
         is_type_alias: bool,
         w: &mut W,
+        sidebar_links: Rc<RefCell<Vec<LinkBlock>>>,
     ) -> fmt::Result {
         let non_stripped_variant_count = self.variants.iter().filter(|i| !i.is_stripped()).count();
         let variants_len = self.variants.len();
@@ -1867,7 +1875,17 @@ impl<'clean> DisplayEnum<'clean> {
         };
 
         if non_stripped_variant_count != 0 {
-            write!(w, "{}", item_variants(cx, it, self.variants, self.def_id))?;
+            write!(
+                w,
+                "{}",
+                item_variants(
+                    cx,
+                    it,
+                    self.variants,
+                    self.def_id,
+                    FieldsLinks::for_enum(Rc::clone(&sidebar_links)),
+                )
+            )?;
         }
         write!(
             w,
@@ -1878,14 +1896,19 @@ impl<'clean> DisplayEnum<'clean> {
                 def_id,
                 AssocItemRender::All,
                 if is_type_alias { Some(self.def_id) } else { None },
-                Rc::new(RefCell::new(Default::default())), // FIXME
+                Rc::new(RefCell::new(ImplsLinks::new(sidebar_links))),
             ),
             document_type_layout(cx, layout_def_id)
         )
     }
 }
 
-fn item_enum(cx: &Context<'_>, it: &clean::Item, e: &clean::Enum) -> impl fmt::Display {
+fn item_enum(
+    cx: &Context<'_>,
+    it: &clean::Item,
+    e: &clean::Enum,
+    sidebar_links: &Rc<RefCell<Vec<LinkBlock>>>,
+) -> impl fmt::Display {
     fmt::from_fn(|w| {
         DisplayEnum {
             variants: &e.variants,
@@ -1893,7 +1916,7 @@ fn item_enum(cx: &Context<'_>, it: &clean::Item, e: &clean::Enum) -> impl fmt::D
             is_non_exhaustive: it.is_non_exhaustive(),
             def_id: it.def_id().unwrap(),
         }
-        .render_into(cx, it, false, w)
+        .render_into(cx, it, false, w, Rc::clone(sidebar_links))
     })
 }
 
@@ -2032,6 +2055,7 @@ fn item_variants(
     it: &clean::Item,
     variants: &IndexVec<VariantIdx, clean::Item>,
     enum_def_id: DefId,
+    fields_links: FieldsLinks,
 ) -> impl fmt::Display {
     fmt::from_fn(move |w| {
         let tcx = cx.tcx;
@@ -2052,7 +2076,8 @@ fn item_variants(
             if variant.is_stripped() {
                 continue;
             }
-            let id = cx.derive_id(format!("{}.{}", ItemType::Variant, variant.name.unwrap()));
+            let variant_name = variant.name.unwrap();
+            let id = cx.derive_id(format!("{}.{}", ItemType::Variant, variant_name));
             write!(
                 w,
                 "<section id=\"{id}\" class=\"variant\">\
@@ -2066,6 +2091,8 @@ fn item_variants(
                 )
                 .maybe_display()
             )?;
+            // Only "top-level" variants are listed in the sidebar.
+            fields_links.push(Link::new(id, variant_name.as_str()));
             render_attributes_in_code(w, variant, "", cx)?;
             let ItemKind::Variant(variant_data) = &variant.kind else { unreachable!() };
             if let clean::VariantKind::CLike = variant_data.kind {
