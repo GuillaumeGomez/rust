@@ -79,6 +79,8 @@ struct ItemVars<'a> {
 #[derive(Debug, PartialEq, Eq, Ord)]
 #[repr(usize)]
 #[allow(dead_code)] // FIXME
+// IMPORTANT: The order of the variants is VERY important as it determines the order in which they
+// are displayed in the sidebar. Be careful if you change it!
 pub(crate) enum SidebarHeading {
     Sections,
     Fields,
@@ -99,7 +101,9 @@ pub(crate) enum SidebarHeading {
     AutoTraitImplementations,
     BlanketImplementations,
     DynCompatibility,
+    ForeignTypesImplementations,
     Implementors,
+    AutoImplementors,
 }
 
 impl SidebarHeading {
@@ -129,7 +133,9 @@ impl SidebarHeading {
             Self::AutoTraitImplementations => "Auto Trait Implementations".to_string(),
             Self::BlanketImplementations => "Blanket Implementations".to_string(),
             Self::DynCompatibility => "Dyn Compatibility".to_string(),
+            Self::ForeignTypesImplementations => "Implementations on Foreign Types".to_string(),
             Self::Implementors => "Implementors".to_string(),
+            Self::AutoImplementors => "Auto Implementors".to_string(),
         }
     }
 }
@@ -323,7 +329,7 @@ pub(super) fn print_item(
             ItemKind::Function(f) | ItemKind::ForeignFunction(f, _) => {
                 write!(buf, "{}", item_function(cx, item, f))
             }
-            ItemKind::Trait(t) => write!(buf, "{}", item_trait(cx, item, t)),
+            ItemKind::Trait(t) => write!(buf, "{}", item_trait(cx, item, t, &sidebar_links)),
             ItemKind::Struct(s) => {
                 write!(buf, "{}", item_struct(cx, item, s, &sidebar_links))
             }
@@ -789,8 +795,14 @@ impl NegativeMarker {
     }
 }
 
-fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt::Display {
-    fmt::from_fn(|w| {
+fn item_trait(
+    cx: &Context<'_>,
+    it: &clean::Item,
+    t: &clean::Trait,
+    sidebar_links: &Rc<RefCell<Vec<LinkBlock>>>,
+) -> impl fmt::Display {
+    fmt::from_fn(move |w| {
+        let sidebar_links = Rc::clone(sidebar_links);
         let tcx = cx.tcx;
         let bounds = print_bounds(&t.bounds, false, cx);
 
@@ -985,12 +997,19 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
         // Trait documentation
         write!(w, "{}", document(cx, it, None, HeadingOffset::H2))?;
 
-        fn trait_item(cx: &Context<'_>, m: &clean::Item, t: &clean::Item) -> impl fmt::Display {
-            fmt::from_fn(|w| {
-                let name = m.name.unwrap();
+        fn trait_item(
+            cx: &Context<'_>,
+            m: &clean::Item,
+            t: &clean::Item,
+            links: &mut Vec<Link>,
+        ) -> impl fmt::Display {
+            let name = m.name.unwrap();
+            let item_type = m.type_();
+            // The id is derived eagerly so the sidebar link points to the exact same anchor.
+            let id = cx.derive_id(format!("{item_type}.{name}"));
+            links.push(Link::new(id.clone(), name.as_str()));
+            fmt::from_fn(move |w| {
                 info!("Documenting {name} on {ty_name:?}", ty_name = t.name);
-                let item_type = m.type_();
-                let id = cx.derive_id(format!("{item_type}.{name}"));
 
                 let content = document_full(m, cx, HeadingOffset::H5).to_string();
 
@@ -1134,6 +1153,13 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
             Ok(())
         }
 
+        let push_block = |heading_kind, heading_id: &str, mut links: Vec<Link>, force: bool| {
+            links.sort();
+            let mut block = LinkBlock::new(heading_kind, heading_id.into(), "", links);
+            block.force_render = force;
+            sidebar_links.borrow_mut().push(block);
+        };
+
         if !required_consts.is_empty() {
             write!(
                 w,
@@ -1145,10 +1171,17 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                     "<div class=\"methods\">",
                 )
             )?;
+            let mut links = Vec::with_capacity(required_consts.len());
             for t in required_consts {
-                write!(w, "{}", trait_item(cx, t, it))?;
+                write!(w, "{}", trait_item(cx, t, it, &mut links))?;
             }
             w.write_str("</div>")?;
+            push_block(
+                SidebarHeading::RequiredAssociatedConstants,
+                "required-associated-consts",
+                links,
+                false,
+            );
         }
         if !provided_consts.is_empty() {
             write!(
@@ -1161,10 +1194,17 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                     "<div class=\"methods\">",
                 )
             )?;
+            let mut links = Vec::with_capacity(provided_consts.len());
             for t in provided_consts {
-                write!(w, "{}", trait_item(cx, t, it))?;
+                write!(w, "{}", trait_item(cx, t, it, &mut links))?;
             }
             w.write_str("</div>")?;
+            push_block(
+                SidebarHeading::ProvidedAssociatedConstants,
+                "provided-associated-consts",
+                links,
+                false,
+            );
         }
 
         if !required_types.is_empty() {
@@ -1178,10 +1218,17 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                     "<div class=\"methods\">",
                 )
             )?;
+            let mut links = Vec::with_capacity(required_types.len());
             for t in required_types {
-                write!(w, "{}", trait_item(cx, t, it))?;
+                write!(w, "{}", trait_item(cx, t, it, &mut links))?;
             }
             w.write_str("</div>")?;
+            push_block(
+                SidebarHeading::RequiredAssociatedTypes,
+                "required-associated-types",
+                links,
+                false,
+            );
         }
         if !provided_types.is_empty() {
             write!(
@@ -1194,10 +1241,17 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                     "<div class=\"methods\">",
                 )
             )?;
+            let mut links = Vec::with_capacity(provided_types.len());
             for t in provided_types {
-                write!(w, "{}", trait_item(cx, t, it))?;
+                write!(w, "{}", trait_item(cx, t, it, &mut links))?;
             }
             w.write_str("</div>")?;
+            push_block(
+                SidebarHeading::ProvidedAssociatedTypes,
+                "provided-associated-types",
+                links,
+                false,
+            );
         }
 
         // Output the documentation for each function individually
@@ -1227,10 +1281,17 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                 w.write_str(" methods is required.</div></span>")?;
             }
 
+            let mut links = Vec::with_capacity(required_fns.len());
             for m in required_fns {
-                write!(w, "{}", trait_item(cx, m, it))?;
+                write!(w, "{}", trait_item(cx, m, it, &mut links))?;
             }
             w.write_str("</div>")?;
+            push_block(
+                SidebarHeading::RequiredMethods,
+                "required-methods",
+                links,
+                must_implement_one_of_functions.is_some(),
+            );
         }
         if !provided_fns.is_empty() {
             write!(
@@ -1243,10 +1304,12 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                     "<div class=\"methods\">",
                 )
             )?;
+            let mut links = Vec::with_capacity(provided_fns.len());
             for m in provided_fns {
-                write!(w, "{}", trait_item(cx, m, it))?;
+                write!(w, "{}", trait_item(cx, m, it, &mut links))?;
             }
             w.write_str("</div>")?;
+            push_block(SidebarHeading::ProvidedMethods, "provided-methods", links, false);
         }
 
         // If there are methods directly on this trait object, render them here.
@@ -1318,6 +1381,24 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
             trait_implementors(cx, w, it, t, &synthetic, &concrete, &foreign, implementor_dups)?;
         } else {
             trait_implementors(cx, w, it, t, &[], &[], &[], implementor_dups)?;
+        }
+
+        sidebar_links.borrow_mut().push(LinkBlock::forced(
+            SidebarHeading::DynCompatibility,
+            "dyn-compatibility".into(),
+            "dyn-compatibility-note",
+        ));
+        sidebar_links.borrow_mut().push(LinkBlock::forced(
+            SidebarHeading::Implementors,
+            "implementors".into(),
+            "impl",
+        ));
+        if t.is_auto(tcx) {
+            sidebar_links.borrow_mut().push(LinkBlock::forced(
+                SidebarHeading::AutoImplementors,
+                "synthetic-implementors".into(),
+                "impl-auto",
+            ));
         }
 
         // [RUSTDOCIMPL] trait.impl
